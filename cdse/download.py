@@ -13,12 +13,14 @@ from urllib.parse import urljoin
 import requests
 
 from cdse._http import make_session
+from cdse.verify import VerificationError, verify_zip
 
 TOKEN_URL = "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token"
 DOWNLOAD_URL = "https://download.dataspace.copernicus.eu/odata/v1/Products({})/$value"
 MAX_WORKERS = 4         # CDSE allows at most 4 concurrent downloads per user
 CHUNK_SIZE = 1024 * 1024
 PART_SUFFIX = ".part"
+_real_sleep = time.sleep  # not affected by tests that patch time.sleep
 
 
 class DownloadError(Exception):
@@ -189,12 +191,18 @@ def _open_stream(session, url, token_manager, max_redirects=5):
 
 
 def download_product(session, token_manager, product, downloadDir,
-                     retries=3, verify_checksum=False, stop_event=None) -> str:
+                     retries=3, verify_checksum=True, stop_event=None, check_safe=True) -> str:
     """Download a single product to '<downloadDir>/<name>.zip'.
 
-    Data is streamed to a '.part' file that is renamed only after the size (and
-    optionally the MD5 checksum) has been verified, so interrupted downloads never
-    look complete. Returns the path of the downloaded file."""
+    Data is streamed to a '.part' file, flushed to disk and verified before it is
+    renamed to '.zip':
+      * byte count against Content-Length,
+      * MD5 against the catalogue checksum (if `verify_checksum` and one is listed),
+      * every archive member is decompressed and checked against its CRC-32,
+      * the .SAFE content is checked for completeness against its manifest
+        (files, sizes, checksums) plus metadata and bands (if `check_safe`).
+    A download failing any check is deleted and retried; if every attempt fails,
+    nothing is left in downloadDir. Returns the path of the verified file."""
     name = product_basename(product)
     target = os.path.join(downloadDir, f"{name}.zip")
     part = target + PART_SUFFIX
@@ -230,36 +238,54 @@ def download_product(session, token_manager, product, downloadDir,
                             written += len(chunk)
                             if md5:
                                 md5.update(chunk)
+                    f.flush()
+                    os.fsync(f.fileno())  # data is on disk before it is verified and renamed
 
+            if written == 0:
+                raise DownloadError("Empty download")
             if expected_size and written != expected_size:
                 raise DownloadError(f"Incomplete download: {written} of {expected_size} bytes")
             if md5 and md5.hexdigest() != expected_md5:
                 raise DownloadError("MD5 checksum mismatch")
+            try:
+                verify_zip(part, expected_name=name, check_safe=check_safe, stop_event=stop_event)
+            except VerificationError as e:
+                raise DownloadError(f"Corrupt or incomplete product: {e}")
             os.replace(part, target)
             return target
-        except KeyboardInterrupt:
-            _remove(part)
-            raise
         except (requests.RequestException, DownloadError, OSError) as e:
-            _remove(part)
             last_error = e
             if attempt < retries:
+                _remove(part)
                 time.sleep(min(10 * 2 ** (attempt - 1), 120))
+        finally:
+            # Whatever happened (error, interrupt, unexpected exception), an unverified
+            # download never stays on disk. After a successful rename there is no part file.
+            _remove(part)
     raise DownloadError(f"{name}: {last_error}")
 
 
 def _remove(path):
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
+    """Delete a file, retrying briefly (on Windows a just-closed file can stay locked
+    for a moment, e.g. by a virus scanner)."""
+    for attempt in range(5):
+        try:
+            os.remove(path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            _real_sleep(0.5 * (attempt + 1))
 
 
 def _fmt_size(n):
     return f"{n / 1024 ** 3:.2f} GB" if n >= 1024 ** 3 else f"{n / 1024 ** 2:.1f} MB"
 
 
-def download_all(products, downloadDir, token_manager, workers=2, retries=3, verify_checksum=False):
+def download_all(products, downloadDir, token_manager, workers=2, retries=3, verify_checksum=True,
+                 check_safe=True):
     """Download products in parallel. Returns the list of names that failed."""
     workers = max(1, min(workers, MAX_WORKERS))
     session = make_session(retries=3, pool_size=workers)
@@ -272,7 +298,7 @@ def download_all(products, downloadDir, token_manager, workers=2, retries=3, ver
 
     pool = ThreadPoolExecutor(max_workers=workers)
     futures = {pool.submit(download_product, session, token_manager, p, downloadDir,
-                           retries, verify_checksum, stop_event): p for p in products}
+                           retries, verify_checksum, stop_event, check_safe): p for p in products}
     try:
         for fut in as_completed(futures):
             p = futures[fut]
@@ -284,7 +310,7 @@ def download_all(products, downloadDir, token_manager, workers=2, retries=3, ver
                 bytes_done += size
                 speed = bytes_done / max(time.time() - t0, 1e-6) / 1024 ** 2
                 print(f'Done {done} / {total} : {name} ({_fmt_size(size)}, avg {speed:.1f} MB/s)', flush=True)
-            except DownloadError as e:
+            except Exception as e:  # DownloadError, or anything unexpected: never stop the batch
                 failed.append(name)
                 print(f'Failed {done} / {total} : {e}', flush=True)
     except KeyboardInterrupt:
@@ -313,8 +339,12 @@ def main(argv=None):
                         help=f'Number of parallel downloads (1-{MAX_WORKERS}, default: 2)')
     parser.add_argument('-r', '--retries', type=int, default=3, metavar='',
                         help='Attempts per product before giving up (default: 3)')
-    parser.add_argument('--checksum', action='store_true',
-                        help='Verify the MD5 checksum of each download (if listed in the JSON)')
+    parser.add_argument('--no-checksum', dest='checksum', action='store_false',
+                        help='Do not verify the MD5 checksum from the JSON (verified by default when listed)')
+    parser.add_argument('--checksum', dest='legacy_checksum', action='store_true',
+                        help=argparse.SUPPRESS)  # kept for old scripts; now the default
+    parser.add_argument('--no-safe-check', dest='safe_check', action='store_false',
+                        help='Only check the archive CRCs, not the .SAFE completeness (manifest, metadata, bands)')
     args = parser.parse_args(argv)
 
     if not os.path.isfile(args.jsonFile):
@@ -349,7 +379,7 @@ def main(argv=None):
     print(f'Downloading {len(todo)} images ({_fmt_size(size)}) with {args.workers} worker(s)...', flush=True)
     try:
         failed = download_all(todo, args.downloadDir, token_manager, args.workers,
-                              max(args.retries, 1), args.checksum)
+                              max(args.retries, 1), args.checksum, args.safe_check)
     except KeyboardInterrupt:
         sys.exit(130)
 

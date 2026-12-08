@@ -18,6 +18,7 @@ setup(
         'console_scripts': [
             'cdse-search=cdse.search:main',
             'cdse-download=cdse.download:main',
+            'cdse-verify=cdse.verify:main',
         ],
     }
 )

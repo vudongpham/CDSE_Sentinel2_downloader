@@ -10,12 +10,22 @@ from unittest import mock
 from cdse import download
 from cdse.download import (DownloadError, TokenManager, download_all, download_product,
                            get_secret_from_text, is_downloaded, load_products)
+from test_verify import make_safe_zip
 
-PAYLOAD = os.urandom(3 * 1024 * 1024 + 17)
+PAYLOAD = make_safe_zip('S2A_MSIL1C_TEST1')
+
+
+def corrupt(data: bytes) -> bytes:
+    """Same length, one flipped byte inside the stored image data -> CRC error."""
+    b = bytearray(data)
+    b[len(b) // 2] ^= 0xFF
+    return bytes(b)
 
 
 class FakeCDSE(BaseHTTPRequestHandler):
     truncate = False
+    corrupt_first = 0
+    payloads = {}
     fail_first = 0
     calls = 0
 
@@ -47,10 +57,13 @@ class FakeCDSE(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
+        payload = cls.payloads.get(self.path.rsplit('/', 1)[-1], PAYLOAD)
+        if cls.calls <= cls.fail_first + cls.corrupt_first:
+            payload = corrupt(payload)
         self.send_response(200)
-        self.send_header('Content-Length', str(len(PAYLOAD)))
+        self.send_header('Content-Length', str(len(payload)))
         self.end_headers()
-        self.wfile.write(PAYLOAD[:1000] if cls.truncate else PAYLOAD)
+        self.wfile.write(payload[:1000] if cls.truncate else payload)
 
 
 class DownloadTestCase(unittest.TestCase):
@@ -66,6 +79,8 @@ class DownloadTestCase(unittest.TestCase):
 
     def setUp(self):
         FakeCDSE.truncate, FakeCDSE.fail_first, FakeCDSE.calls = False, 0, 0
+        FakeCDSE.corrupt_first = 0
+        FakeCDSE.payloads = {f'id-{i}': make_safe_zip(f'S2A_MSIL1C_TEST{i}') for i in range(5)}
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = self.tmp.name
         self.patches = [
@@ -88,6 +103,34 @@ class DownloadTestCase(unittest.TestCase):
         if md5:
             p['Checksum'] = [{'Algorithm': 'MD5', 'Value': md5}]
         return p
+
+    def test_corrupt_zip_is_deleted_then_retried(self):
+        FakeCDSE.corrupt_first = 1
+        path = download_product(self.session, self.tm, self.product(), self.dir, retries=2)
+        with open(path, 'rb') as f:
+            self.assertEqual(f.read(), PAYLOAD)
+
+    def test_corrupt_zip_never_kept(self):
+        FakeCDSE.corrupt_first = 99
+        with self.assertRaisesRegex(DownloadError, 'Corrupt'):
+            download_product(self.session, self.tm, self.product(), self.dir, retries=2)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_incomplete_safe_never_kept(self):
+        FakeCDSE.payloads['id-1'] = make_safe_zip('S2A_MSIL1C_TEST1', drop=['INSPIRE.xml'])
+        with self.assertRaisesRegex(DownloadError, 'missing file'):
+            download_product(self.session, self.tm, self.product(), self.dir, retries=2)
+        self.assertEqual(os.listdir(self.dir), [])
+        # with the .SAFE check disabled only the CRCs are checked
+        download_product(self.session, self.tm, self.product(), self.dir, check_safe=False)
+        self.assertTrue(is_downloaded('S2A_MSIL1C_TEST1', self.dir))
+
+    def test_interrupt_leaves_no_file(self):
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(KeyboardInterrupt):
+            download_product(self.session, self.tm, self.product(), self.dir, stop_event=stop)
+        self.assertEqual(os.listdir(self.dir), [])
 
     def test_download_follows_redirect_and_verifies(self):
         md5 = hashlib.md5(PAYLOAD).hexdigest()

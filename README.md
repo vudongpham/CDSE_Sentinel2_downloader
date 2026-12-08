@@ -5,7 +5,7 @@
 
 Search and download Sentinel-2 A,B,C (L1C or L2A) from https://dataspace.copernicus.eu/ using OData query.
 
-Features: parallel catalogue search, parallel downloads (up to 4, the CDSE limit), automatic retries with backoff, automatic token refresh, size/MD5 verification and safe resuming (unfinished downloads are kept as `.part` files and never mistaken for complete ones).
+Features: parallel catalogue search, parallel downloads (up to 4, the CDSE limit), automatic retries with backoff, automatic token refresh, safe resuming, and verified downloads: a `.zip` is only kept if it is intact and the `.SAFE` product inside is complete (see below). Anything that fails a check is deleted and downloaded again.
 
 ### Install with Docker image
 ```
@@ -117,7 +117,16 @@ password
 <i>Optional arguments:</i>
 - -w | --workers: Number of parallel downloads, 1-4 (default: 2)
 - -r | --retries: Attempts per product before giving up (default: 3)
-- --checksum: Verify the MD5 checksum of every download against the JSON metadata
+- --no-checksum: Skip the MD5 check against the JSON metadata (on by default)
+- --no-safe-check: Only check the archive CRCs, skip the `.SAFE` completeness check
+
+Every download is written to a `<name>.zip.part` file and only renamed to `<name>.zip` after all of these checks pass:
+1. the byte count matches the server's `Content-Length` and the MD5 matches the catalogue checksum,
+2. every file in the archive decompresses and matches its CRC-32 (the archive is not corrupt),
+3. the archive holds exactly one `<name>.SAFE` folder, and every file listed in its `manifest.safe` is present with the listed size and MD5,
+4. the product metadata (`MTD_MSIL1C.xml` / `MTD_MSIL2A.xml`), a `GRANULE` folder and all bands of the processing level are present.
+
+A download that fails a check is deleted and retried; if all retries fail, nothing is left in downloadDir (also on Ctrl+C or errors). Some old products from before processing baseline 05.00 have a broken manifest (copied from the L1C input or with wrong sizes for every file); such manifests are ignored and the product is judged on steps 2 and 4.
 
 Products already present in downloadDir are skipped, so re-running the same command resumes an interrupted or partially failed job. The command exits with a non-zero code if any product failed.
 
@@ -141,6 +150,14 @@ cdse-download \
     $(pwd)/download_dir \
     $(pwd)/test_data/secret.txt
 ```
+
+#### 3. Verify existing products (no credential required)
+Check `.zip` files and extracted `.SAFE` folders already on disk, e.g. ones downloaded with an older version:
+```
+cdse-verify <download_dir>             # report only
+cdse-verify <download_dir> --delete    # delete corrupt/incomplete products
+```
+Arguments can be directories (all `*.zip` and `*.SAFE` in them are checked), `.zip` files or `.SAFE` folders. `--fast` skips the per-file checksums of `.SAFE` folders. After `--delete`, run the same `cdse-download` command again to fetch the deleted products. Exits with code 1 if anything is corrupt.
 
 ### Running the tests
 ```
