@@ -119,6 +119,7 @@ password
 - -r | --retries: Attempts per product before giving up (default: 3)
 - --no-checksum: Skip the MD5 check against the JSON metadata (on by default)
 - --no-safe-check: Only check the archive CRCs, skip the `.SAFE` completeness check
+- --no-file-check: Do not check if files exist. 
 
 Every download is written to a `<name>.zip.part` file and only renamed to `<name>.zip` after all of these checks pass:
 1. the byte count matches the server's `Content-Length` and the MD5 matches the catalogue checksum,
