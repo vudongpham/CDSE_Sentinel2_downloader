@@ -345,6 +345,8 @@ def main(argv=None):
                         help=argparse.SUPPRESS)  # kept for old scripts; now the default
     parser.add_argument('--no-safe-check', dest='safe_check', action='store_false',
                         help='Only check the archive CRCs, not the .SAFE completeness (manifest, metadata, bands)')
+    parser.add_argument('--no-file-check', dest='file_exists_check', action='store_false',
+                        help='Do not check at all if files are already there (for example if you clone in an empty folder')
     args = parser.parse_args(argv)
 
     if not os.path.isfile(args.jsonFile):
@@ -361,7 +363,10 @@ def main(argv=None):
 
     # drop duplicates and products already in downloadDir
     products = list({p['Id']: p for p in products}.values())
-    todo = [p for p in products if not is_downloaded(product_basename(p), args.downloadDir)]
+    if args.file_exists_check:
+        todo = [p for p in products if not is_downloaded(product_basename(p), args.downloadDir)]
+    else:
+        todo = products
     if len(todo) < len(products):
         print(f'Skipping {len(products) - len(todo)} images already in {args.downloadDir}')
     if not todo:
