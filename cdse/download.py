@@ -54,16 +54,30 @@ def read_json_results(jsonFile):
     return [d['Id'] for d in data], [product_basename(d) for d in data]
 
 
+def downloaded_names(downloadDir) -> set:
+    """Names of the products present in downloadDir, from a single directory listing.
+
+    A product counts as downloaded if '<name>.zip' / '<name>.SAFE' (or any '<name>.*'
+    that is not an unfinished '.part' file) exists. Listing the folder once keeps the
+    check fast when it already holds many thousands of products."""
+    try:
+        with os.scandir(downloadDir) as it:
+            return {e.name.split('.', 1)[0] for e in it
+                    if '.' in e.name and not e.name.endswith(PART_SUFFIX)}
+    except FileNotFoundError:
+        return set()
+
+
 def is_downloaded(image_name, downloadDir) -> bool:
-    """A product counts as downloaded if '<name>.zip' / '<name>.SAFE' (or any '<name>.*'
-    that is not an unfinished '.part' file) exists in downloadDir."""
+    """Check a single product. To check many, call downloaded_names() once instead."""
     pattern = os.path.join(glob.escape(downloadDir), f"{glob.escape(image_name)}.*")
     return any(not f.endswith(PART_SUFFIX) for f in glob.glob(pattern))
 
 
 def filtering_dir(image_id, image_name, downloadDir):
     """Backwards compatible helper: drop products already present in downloadDir."""
-    keep = [(i, n) for i, n in zip(image_id, image_name) if not is_downloaded(n, downloadDir)]
+    done = downloaded_names(downloadDir)
+    keep = [(i, n) for i, n in zip(image_id, image_name) if n not in done]
     return [k[0] for k in keep], [k[1] for k in keep]
 
 
@@ -361,7 +375,8 @@ def main(argv=None):
 
     # drop duplicates and products already in downloadDir
     products = list({p['Id']: p for p in products}.values())
-    todo = [p for p in products if not is_downloaded(product_basename(p), args.downloadDir)]
+    done = downloaded_names(args.downloadDir)
+    todo = [p for p in products if product_basename(p) not in done]
     if len(todo) < len(products):
         print(f'Skipping {len(products) - len(todo)} images already in {args.downloadDir}')
     if not todo:

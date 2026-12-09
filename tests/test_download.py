@@ -9,7 +9,8 @@ from unittest import mock
 
 from cdse import download
 from cdse.download import (DownloadError, TokenManager, download_all, download_product,
-                           get_secret_from_text, is_downloaded, load_products)
+                           downloaded_names, get_secret_from_text, is_downloaded,
+                           load_products)
 from test_verify import make_safe_zip
 
 PAYLOAD = make_safe_zip('S2A_MSIL1C_TEST1')
@@ -166,6 +167,14 @@ class DownloadTestCase(unittest.TestCase):
         self.assertFalse(is_downloaded('S2A_X', self.dir))
         open(os.path.join(self.dir, 'S2A_X.zip'), 'w').close()
         self.assertTrue(is_downloaded('S2A_X', self.dir))
+
+    def test_downloaded_names_matches_is_downloaded(self):
+        for f in ('S2A_A.zip', 'S2A_B.zip.part', 'S2A_C.SAFE', 'notes'):
+            open(os.path.join(self.dir, f), 'w').close()
+        done = downloaded_names(self.dir)
+        for name in ('S2A_A', 'S2A_B', 'S2A_C', 'notes', 'S2A_D'):
+            self.assertEqual(name in done, is_downloaded(name, self.dir), name)
+        self.assertEqual(downloaded_names(os.path.join(self.dir, 'missing')), set())
 
     def test_token_refresh_on_expiry(self):
         self.assertEqual(self.tm.get(), 'tok')
